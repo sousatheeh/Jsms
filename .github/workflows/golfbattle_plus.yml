@@ -1,0 +1,254 @@
+name: build-golfbattle-plus
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps
+        run: brew install cmake
+
+      - name: Build Dobby (iOS arm64)
+        run: |
+          set -e
+          git clone --depth 1 --recursive https://github.com/jmpews/Dobby.git /tmp/Dobby
+          cd /tmp/Dobby
+          mkdir -p build-ios && cd build-ios
+          cmake .. \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release
+          make -j$(sysctl -n hw.ncpu)
+          mkdir -p "$GITHUB_WORKSPACE/vendor"
+          find . -name "libdobby.a" -exec cp {} "$GITHUB_WORKSPACE/vendor/" \;
+          find /tmp/Dobby -name "dobby.h" -exec cp {} "$GITHUB_WORKSPACE/vendor/" \;
+
+      - name: Write main.mm
+        run: |
+          cat > main.mm <<'MAINMM'
+          // language: Objective-C++ / C++, file: main.mm
+          // target: iOS 15+, arm64
+          // goal: Button E triggers iOSGods via Forced Activation
+
+          #import <UIKit/UIKit.h>
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+
+          static NSString *g_logPath = nil;
+          static void SetupLogFile() {
+              NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+              g_logPath = [[paths objectAtIndex:0] stringByAppendingPathComponent:@"Lunar_Log.txt"];
+              [[NSFileManager defaultManager] removeItemAtPath:g_logPath error:nil];
+          }
+
+          static void LogToFile(NSString *format, ...) {
+              va_list args; va_start(args, format);
+              NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+              va_end(args);
+              NSLog(@"[LN] %@", msg);
+              if (!g_logPath) return;
+              NSString *line = [NSString stringWithFormat:@"[LN] %@\n", msg];
+              NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:g_logPath];
+              if (fh) { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
+              else { [line writeToFile:g_logPath atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+          }
+
+          // === PROCURA O TEXTO E OS COMPONENTES ===
+          UIView *findLabelWithText(UIView *parent, NSString *text) {
+              if ([parent isKindOfClass:[UILabel class]]) {
+                  UILabel *lbl = (UILabel *)parent;
+                  if ([lbl.text containsString:text]) return lbl;
+              }
+              for (UIView *sub in parent.subviews) {
+                  UIView *res = findLabelWithText(sub, text);
+                  if (res) return res;
+              }
+              return nil;
+          }
+
+          // === PROTOCOLO DE ATIVAÇÃO FORÇADA ===
+          static void force_activate_button(UIView *target) {
+              if (!target) return;
+              
+              // 1. Accessibility
+              if ([target respondsToSelector:@selector(accessibilityActivate)]) {
+                  if ([target accessibilityActivate]) {
+                      LogToFile(@"[Force] Ativado via Accessibility!");
+                      return;
+                  }
+              }
+
+              // 2. GestureRecognizers
+              if (target.gestureRecognizers.count > 0) {
+                  for (UIGestureRecognizer *gr in target.gestureRecognizers) {
+                      if ([gr isKindOfClass:[UITapGestureRecognizer class]]) {
+                          [gr setState:UIGestureRecognizerStateBegan];
+                          [gr setState:UIGestureRecognizerStateEnded];
+                          LogToFile(@"[Force] Ativado via TapGesture!");
+                      }
+                  }
+              }
+
+              // 3. Control Events
+              if ([target isKindOfClass:[UIControl class]]) {
+                  [(UIControl *)target sendActionsForControlEvents:UIControlEventTouchUpInside];
+                  LogToFile(@"[Force] Ativado via TouchUpInside!");
+                  return;
+              }
+
+              // 4. TableView Row
+              if ([target isKindOfClass:[UITableViewCell class]]) {
+                  UITableView *table = (UITableView *)target.superview;
+                  if ([table isKindOfClass:[UITableView class]]) {
+                      NSIndexPath *ip = [table indexPathForCell:(UITableViewCell *)target];
+                      if (ip) {
+                          [table.delegate tableView:table didSelectRowAtIndexPath:ip];
+                          [table deselectRowAtIndexPath:ip animated:YES];
+                          LogToFile(@"[Force] Ativado via didSelectRowAtIndexPath!");
+                      }
+                  }
+              }
+          }
+
+          // === A JANELA DO MENU (L e E) ===
+          @interface LunarMenuWindow : UIWindow
+          @property (nonatomic, strong) UIButton* toggleL;
+          @property (nonatomic, strong) UIButton* toggleE;
+          @property (nonatomic, strong) UIView*   panel;
+          @end
+
+          @implementation LunarMenuWindow
+          - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+              UIView *hitView = [super hitTest:point withEvent:event];
+              if (hitView == self.toggleL || hitView == self.toggleE || [hitView isDescendantOfView:self.panel]) return hitView;
+              if (hitView == self || hitView == self.rootViewController.view) return nil;
+              return hitView;
+          }
+
+          - (instancetype)init {
+              if ((self = [super initWithFrame:UIScreen.mainScreen.bounds])) {
+                  self.windowLevel = UIWindowLevelAlert + 1000;
+                  self.backgroundColor = UIColor.clearColor;
+                  self.rootViewController = [[UIViewController alloc] init];
+                  self.rootViewController.view.backgroundColor = [UIColor clearColor];
+
+                  // Botão L
+                  self.toggleL = [UIButton buttonWithType:UIButtonTypeSystem];
+                  self.toggleL.frame = CGRectMake(20, 100, 56, 56);
+                  self.toggleL.layer.cornerRadius = 28;
+                  self.toggleL.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+                  [self.toggleL setTitle:@"L" forState:UIControlStateNormal];
+                  [self.toggleL setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+                  [self.toggleL addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+                  [self.rootViewController.view addSubview:self.toggleL];
+
+                  // Botão E
+                  self.toggleE = [UIButton buttonWithType:UIButtonTypeSystem];
+                  self.toggleE.frame = CGRectMake(85, 100, 56, 56);
+                  self.toggleE.layer.cornerRadius = 28;
+                  self.toggleE.backgroundColor = [UIColor colorWithRed:0.8 green:0.2 blue:0.2 alpha:0.85];
+                  [self.toggleE setTitle:@"E" forState:UIControlStateNormal];
+                  [self.toggleE setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+                  self.toggleE.titleLabel.font = [UIFont boldSystemFontOfSize:22];
+                  [self.toggleE addTarget:self action:@selector(activateIOSGods) forControlEvents:UIControlEventTouchUpInside];
+                  [self.rootViewController.view addSubview:self.toggleE];
+
+                  self.panel = [[UIView alloc] initWithFrame:CGRectMake(20, 170, 260, 100)];
+                  self.panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.88];
+                  self.panel.layer.cornerRadius = 12;
+                  self.panel.hidden = YES;
+                  [self.rootViewController.view addSubview:self.panel];
+
+                  UILabel* info = [[UILabel alloc] initWithFrame:CGRectMake(15, 15, 230, 70)];
+                  info.text = @"O botão E ativa o Hole In One do iOSGods via Força Bruta.";
+                  info.numberOfLines = 0;
+                  info.textColor = UIColor.whiteColor;
+                  info.font = [UIFont systemFontOfSize:12];
+                  [self.panel addSubview:info];
+              }
+              return self;
+          }
+
+          - (void)togglePanel { self.panel.hidden = !self.panel.hidden; }
+
+          - (void)activateIOSGods {
+              LogToFile(@"[Menu] Botao E clicado. A forcar ativacao...");
+              
+              UIWindow *godWin = nil;
+              for (UIWindow *w in [UIApplication sharedApplication].windows) {
+                  if ([NSStringFromClass([w class]) containsString:@"GameGodWindow"] && !w.hidden) {
+                      godWin = w;
+                      break;
+                  }
+              }
+
+              if (!godWin) {
+                  LogToFile(@"[iOSGods] Janela nao encontrada. Abre o menu primeiro.");
+                  return;
+              }
+
+              UIView *label = findLabelWithText(godWin, @"Hole In One");
+              if (!label) {
+                  LogToFile(@"[iOSGods] Label 'Hole In One' nao encontrada.");
+                  return;
+              }
+
+              UIView *target = label;
+              while (target && ![target isKindOfClass:[UITableViewCell class]] && ![NSStringFromClass([target class]) containsString:@"RippleButton"]) {
+                  target = target.superview;
+              }
+              if (!target) target = label.superview;
+
+              // Dispara o protocolo de força bruta
+              force_activate_button(target);
+          }
+          @end
+
+          __attribute__((constructor))
+          static void on_load() {
+              SetupLogFile();
+              LogToFile(@"loaded");
+              
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  static LunarMenuWindow* menu = nil;
+                  menu = [[LunarMenuWindow alloc] init];
+                  menu.hidden = NO;
+                  LogToFile(@"menu ready");
+              });
+          }
+          MAINMM
+
+      - name: Compile dylib (xcrun)
+        run: |
+          set -e
+          xcrun -sdk iphoneos clang++ \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -fblocks \
+            -std=c++17 \
+            -Ivendor -I. \
+            -dynamiclib -o golfcheat.dylib \
+            main.mm \
+            vendor/libdobby.a \
+            -framework Foundation \
+            -framework UIKit \
+            -Wl,-undefined,dynamic_lookup
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: golfbattle-plus-build
+          path: golfcheat.dylib
+          retention-days: 30
